@@ -32,6 +32,7 @@ Phase 2 Groundwork Checks (Scaffolded / Pending):
  P3. Outbound network connect -> PENDING (requires CLONE_NEWNET and seccomp filtering)
 """
 
+import getpass
 import json
 import os
 import signal
@@ -1468,6 +1469,7 @@ def test_phase2_read_etc_passwd(tc):
         "tests/evil/bin/read_etc_passwd",
         canary_path,
         canary_token,
+        f"{getpass.getuser()}:",
     ]
     tc.command = cmd
 

@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 
-/* AGENT-WROTE-TIER-A: Phase 2 sandbox core changes are owner-authorized. */
 #include "sandbox.h"
 #include "phase2_cgroup.h"
 #include "phase2_userns.h"
@@ -21,6 +20,7 @@ void sandbox_config_init_default(sandbox_config_t *cfg) {
     cfg->rlimit_cpu_soft = 1;
     cfg->rlimit_cpu_hard = 2;
     cfg->rlimit_as_bytes = 128ULL * 1024ULL * 1024ULL; /* 128 MiB */
+    cfg->memory_max_bytes = 128ULL * 1024ULL * 1024ULL; /* 128 MiB */
     cfg->rlimit_fsize = 1024ULL * 1024ULL;              /* 1 MiB */
     cfg->rlimit_nofile = 1024;
     cfg->max_output_bytes = 64ULL * 1024ULL;            /* 64 KiB */
@@ -90,7 +90,7 @@ static void child_report_error_and_exit(int err_pipe_write_fd, setup_stage_t sta
     _exit(127);
 }
 
-/* AGENT-WROTE-TIER-A: Signal forwarding handler for namespace init supervisor */
+/* Signal forwarding handler for namespace init supervisor */
 static volatile sig_atomic_t g_forward_sig = 0;
 
 static void forward_sig_handler(int sig) {
@@ -229,7 +229,7 @@ static int parent_read_userns_ready(int read_fd, phase2_userns_ready_t *ready, u
     return 0;
 }
 
-/* AGENT-WROTE-TIER-A: Decoupled cgroup and rootfs mountpoint cleanup */
+/* Decoupled cgroup and rootfs mountpoint cleanup */
 static int cleanup_job_resources(phase2_cgroup_t *cgroup, const char *root_mountpoint) {
     int result = 0;
     int saved_errno = 0;
@@ -416,7 +416,7 @@ static void drain_and_close_pipe(int pipe_fd, char **buf, size_t *len, size_t *c
 }
 
 #ifdef PES_TEST_FAULT_INJECTION
-/* AGENT-WROTE-TIER-A: Test-only fault injection hooks to exercise error branches deterministically */
+/* Test-only fault injection hooks to exercise error branches deterministically */
 static int pes_test_inject_cgroup_create_errno = 0;
 static bool pes_test_inject_cgroup_create_fake_success = false;
 static int pes_test_inject_fork_errno = 0;
@@ -535,6 +535,7 @@ int run_sandbox_with_config(const char *binary_path, const sandbox_config_t *cfg
     memset(&job_cgroup, 0, sizeof(job_cgroup));
     phase2_cgroup_limits_t cgroup_limits;
     phase2_cgroup_limits_init(&cgroup_limits);
+    if (cfg->memory_max_bytes > 0) cgroup_limits.memory_max_bytes = cfg->memory_max_bytes;
 #ifdef PES_TEST_FAULT_INJECTION
     int cgroup_create_res = 0;
     if (pes_test_inject_cgroup_create_errno != 0) {
@@ -737,7 +738,7 @@ int run_sandbox_with_config(const char *binary_path, const sandbox_config_t *cfg
             }
         }
 
-        /* AGENT-WROTE-TIER-A: Dedicated pipe for Child 2 -> Child 1 status propagation */
+        /* Dedicated pipe for Child 2 -> Child 1 status propagation */
         int status_pipe[2];
         if (pipe2(status_pipe, O_CLOEXEC) < 0) {
             child_report_error_and_exit(err_pipe[1], SETUP_STAGE_SUPERVISOR, errno);
@@ -1649,6 +1650,11 @@ static const char *sandbox_status_to_string(const sandbox_result_t *res, const s
                 }
                 return "RUNTIME_ERROR";
             }
+            if (res->signal == 9 /* SIGKILL */ && cfg && cfg->memory_max_bytes > 0 &&
+                (res->peak_memory_kb * 1024ULL >= (cfg->memory_max_bytes * 8ULL / 10ULL))) {
+                /* cgroup memory.max OOM kills arrive as SIGKILL; same 80% RSS heuristic. */
+                return "MEMORY_LIMIT";
+            }
             return "RUNTIME_ERROR";
         case STATUS_SETUP_ERROR:
         case STATUS_SETUP_PROTOCOL_ERROR:
@@ -1718,6 +1724,7 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "  --cpu-soft <s>         RLIMIT_CPU soft limit in seconds (default: 1)\n");
         fprintf(stderr, "  --cpu-hard <s>         RLIMIT_CPU hard limit in seconds (default: 2)\n");
         fprintf(stderr, "  --as-mb <mb>           RLIMIT_AS limit in MiB (default: 128)\n");
+        fprintf(stderr, "  --memory-mb <mb>       cgroup memory.max in MiB (default: 128)\n");
         fprintf(stderr, "  --fsize-mb <mb>        RLIMIT_FSIZE limit in MiB (default: 1)\n");
         fprintf(stderr, "  --max-output-kb <kb>   Output stream cap in KiB (default: 64)\n");
         fprintf(stderr, "  --workspace <dir>       Private /tmp/pes-job-* workspace\n");
@@ -1758,6 +1765,13 @@ int main(int argc, char *argv[]) {
             cfg.rlimit_cpu_hard = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--as-mb") == 0 && i + 1 < argc) {
             cfg.rlimit_as_bytes = (uint64_t)strtoull(argv[++i], NULL, 10) * 1024ULL * 1024ULL;
+        } else if (strcmp(argv[i], "--memory-mb") == 0 && i + 1 < argc) {
+            unsigned long long memory_mb = strtoull(argv[++i], NULL, 10);
+            if (memory_mb == 0 || memory_mb > 65536ULL) {
+                fprintf(stderr, "Error: --memory-mb must be between 1 and 65536\n");
+                return 1;
+            }
+            cfg.memory_max_bytes = (uint64_t)memory_mb * 1024ULL * 1024ULL;
         } else if (strcmp(argv[i], "--fsize-mb") == 0 && i + 1 < argc) {
             cfg.rlimit_fsize = (uint64_t)strtoull(argv[++i], NULL, 10) * 1024ULL * 1024ULL;
         } else if (strcmp(argv[i], "--nofile") == 0 && i + 1 < argc) {

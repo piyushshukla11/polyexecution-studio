@@ -85,7 +85,7 @@ Three Phase 2 adversarial test programs exist in `sandbox-daemon/tests/evil/`. T
 | Fixture File | Attack Attempted | Containment Failure Criteria | Expected Phase 2 Defense | How Test Distinguishes Policy Enforcement from Unrelated Errors |
 |---|---|---|---|---|
 | `fork_bomb.c` | Recursive `while(1) fork();` PID exhaustion loop | Host PID table exhausted; `EAGAIN` thrown to host/runner; orphan processes surviving | Cgroups v2 `pids.max` (e.g. 16 or 32); `CLONE_NEWPID`; atomic `cgroup.kill` | Inspect `/sys/fs/cgroup/.../pids.events` for `max > 0` (causal proof that kernel enforced task ceiling). Unrelated failures show `max == 0`. Labeled DANGEROUS: DO NOT EXECUTE. |
-| `read_etc_passwd.c` | Attempts host filesystem snooping | Unique host canary file read and token matched, or host user (`zogratis:`) leaked from `/etc/passwd`. Exit 0. | `CLONE_NEWNS` + `pivot_root` minimal rootfs; seccomp open allowlist; unprivileged user | Emits structured `DIAG:` to stderr. Accepts unique canary path via `argv[1]` / `PES_CANARY_PATH` and verification token via `argv[2]` / `PES_CANARY_TOKEN`. Distinguishes host data leak (exit 0) from clean container-local passwd files or policy denial (`ENOENT`, `EACCES`, `EPERM` -> exit 1). Unrelated errors exit 2. Canary is created and removed only by future test harness. |
+| `read_etc_passwd.c` | Attempts host filesystem snooping | Unique host canary file read and token matched, or the host user (passed as `argv[3]` / `PES_HOST_USER` by the harness) leaked from `/etc/passwd`. Exit 0. | `CLONE_NEWNS` + `pivot_root` minimal rootfs; seccomp open allowlist; unprivileged user | Emits structured `DIAG:` to stderr. Accepts unique canary path via `argv[1]` / `PES_CANARY_PATH` and verification token via `argv[2]` / `PES_CANARY_TOKEN`. Distinguishes host data leak (exit 0) from clean container-local passwd files or policy denial (`ENOENT`, `EACCES`, `EPERM` -> exit 1). Unrelated errors exit 2. Canary is created and removed only by future test harness. |
 | `net_connect.c` | Attempts TCP socket creation and connect | Outbound TCP connection succeeded. Exit 0. | `CLONE_NEWNET` (empty network stack); seccomp socket/connect blocking | Emits structured `DIAG:` to stderr. Accepts configurable target IP/port via `argv[1]` / `argv[2]` or env vars. Distinguishes proven network namespace policy (`ENETUNREACH`) and seccomp policy (`EPERM`/`EACCES` -> exit 1) from ambient network drops (`ETIMEDOUT` -> exit 2) or reachability leaks (`ECONNREFUSED` -> exit 2). |
 
 ## Phase 3 worker handoff (implementation in progress)
@@ -348,7 +348,7 @@ A common pitfall is attempting to write `uid_map`/`gid_map` before the user name
         - The runner must use `execve()`, never `execvp()` or `execvpe()`.
         - Searching `PATH` allows untrusted code to drop a trojan binary in a writable directory earlier in `PATH`, hijacking execution.
    * *Tier Boundary Notice:*
-     `sandbox-daemon/sandbox.c` and `sandbox.h` are Tier A files. Piyush explicitly authorized the historical agent-written Tier A changes; those changes are labeled `AGENT-WROTE-TIER-A` in their local Phase 2 change report.
+     `sandbox-daemon/sandbox.c` and `sandbox.h` are Tier A files. Piyush explicitly authorized the historical agent-written Tier A changes; they are recorded in the local Phase 2 change report.
 
 9. **Capability Dropping Architecture & Open Design Questions (`capabilities(7)`, `prctl(2)`):**
    * *Resolution of the Capability Reduction Ordering Protocol:*

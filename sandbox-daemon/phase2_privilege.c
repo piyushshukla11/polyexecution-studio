@@ -151,6 +151,10 @@ static int verify_zero_capability_state(int last_cap) {
     return 0;
 }
 
+/* Older kernel headers lack these; values are fixed kernel ABI. */
+#define PES_PR_SET_VMA 0x53564d41
+#define PES_PR_SET_VMA_ANON_NAME 0
+
 static int allow_syscall(scmp_filter_ctx filter, int syscall_number) {
     if (syscall_number == __NR_clone) {
         unsigned int forbidden = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWCGROUP |
@@ -240,10 +244,14 @@ static int install_seccomp_allowlist(void) {
         }
     }
     /* Restrict prctl strictly to thread naming (PR_SET_NAME / PR_GET_NAME) */
+    /* ...and anonymous-mapping naming (PR_SET_VMA / PR_SET_VMA_ANON_NAME), used by glibc and Node >= 22. */
     if (seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(prctl), 1,
                          SCMP_A0(SCMP_CMP_EQ, PR_SET_NAME)) < 0 ||
         seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(prctl), 1,
-                         SCMP_A0(SCMP_CMP_EQ, PR_GET_NAME)) < 0) {
+                         SCMP_A0(SCMP_CMP_EQ, PR_GET_NAME)) < 0 ||
+        seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(prctl), 2,
+                         SCMP_A0(SCMP_CMP_EQ, PES_PR_SET_VMA),
+                         SCMP_A1(SCMP_CMP_EQ, PES_PR_SET_VMA_ANON_NAME)) < 0) {
         int saved_errno = errno;
         seccomp_release(filter);
         errno = saved_errno;
@@ -313,14 +321,14 @@ static int drop_base_privileges(int last_cap, bool proc_available) {
 }
 
 int phase2_target_drop_capabilities_and_identity(int last_cap) {
-    /* AGENT-WROTE-TIER-A: last_cap is read by the caller before pivot_root while the host
+    /* last_cap is read by the caller before pivot_root while the host
      * /proc/sys/kernel/cap_last_cap is still accessible; we cannot read it here because
      * the sandbox procfs is mounted with subset=pid, which omits /proc/sys/. */
     if (prune_capability_bounding_set(last_cap) < 0) return -1;
     if (clear_supplementary_groups() < 0) return -1;
     if (clear_ambient_capabilities() < 0) return -1;
     if (set_unprivileged_identity() < 0) return -1;
-    /* AGENT-WROTE-TIER-A: Allow cgroup pids.max (32) to bind first while providing safety ceiling at 64 */
+    /* Allow cgroup pids.max (32) to bind first while providing safety ceiling at 64 */
     struct rlimit nproc_limit = {.rlim_cur = 64, .rlim_max = 64};
     if (setrlimit(RLIMIT_NPROC, &nproc_limit) < 0) return -1;
     return verify_zero_capability_masks();

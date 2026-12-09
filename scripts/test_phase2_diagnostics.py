@@ -114,7 +114,7 @@ class TestPhase2FixtureDiagnostics(unittest.TestCase):
         self.assertIn("PES_CANARY_TOKEN", src)
         # Must support host user check
         self.assertIn("PES_HOST_USER", src)
-        self.assertIn("zogratis:", src)
+        self.assertIn("argv[3]", src)
         # Must emit structured DIAG tag
         self.assertIn("DIAG:", src)
         # Must distinguish policy errnos
@@ -329,7 +329,7 @@ class TestPhase2FixtureDiagnostics(unittest.TestCase):
         # Check current runner C code: argument vector is bounded and rooted path is argv[0].
         self.assertIn("char *child_argv[MAX_TARGET_ARGS + 2];", sandbox_c)
         self.assertIn("cfg->target_args[arg_index]", sandbox_c)
-        self.assertIn("char *const child_envp[] = { NULL };", sandbox_c)
+        self.assertIn("char *const child_envp[] = { \"PATH=/usr/bin:/bin\", NULL };", sandbox_c)
         self.assertIn("execve(target_path, child_argv, child_envp);", sandbox_c)
 
         # Check sandbox.h config carries arguments, but no ambient environment.

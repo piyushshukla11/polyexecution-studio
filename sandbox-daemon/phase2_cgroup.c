@@ -160,6 +160,16 @@ static int find_delegated_parent(const char *cgroup_root, const char *relative,
     return -1;
 }
 
+/*
+ * memory.max only bounds resident memory: without memory.swap.max = 0 the kernel pushes the
+ * excess to swap/zswap and the job keeps running past its limit. The file is absent only on
+ * kernels built without swap support, where there is nothing to bypass.
+ */
+static int disable_swap(const char *cgroup_path) {
+    if (write_value(cgroup_path, "memory.swap.max", "0") == 0) return 0;
+    return errno == ENOENT ? 0 : -1;
+}
+
 void phase2_cgroup_limits_init(phase2_cgroup_limits_t *limits) {
     if (!limits) return;
     limits->memory_max_bytes = 128ULL * 1024ULL * 1024ULL;
@@ -205,7 +215,8 @@ int phase2_cgroup_create(phase2_cgroup_t *cgroup,
 
     if (write_value(cgroup->path, "cpu.max", cpu_max) < 0 ||
         write_value(cgroup->path, "memory.max", memory_max) < 0 ||
-        write_value(cgroup->path, "pids.max", pids_max) < 0) {
+        write_value(cgroup->path, "pids.max", pids_max) < 0 ||
+        disable_swap(cgroup->path) < 0) {
         int saved_errno = errno;
         if (phase2_cgroup_kill(cgroup) < 0 || phase2_cgroup_remove(cgroup) < 0) {
             return -1;
