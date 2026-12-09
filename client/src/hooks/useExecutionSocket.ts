@@ -17,12 +17,24 @@ export interface UseExecutionSocketOptions {
   onServerMessage?: (event: IncomingServerEvent) => void;
 }
 
+/**
+ * Same-origin `/ws`: served by the nginx reverse proxy in Docker Compose and by the Vite
+ * dev/preview proxy locally (see vite.config.ts), so the browser never needs the gateway port.
+ */
+export function defaultWebSocketUrl(): string {
+  if (typeof window === 'undefined' || !window.location?.host) {
+    return 'ws://127.0.0.1:8080/ws';
+  }
+  const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${scheme}://${window.location.host}/ws`;
+}
+
 export function useExecutionSocket(options?: UseExecutionSocketOptions) {
   const wsUrl =
     options?.url ||
     (typeof window !== 'undefined' &&
       (window as unknown as { __PES_WS_URL?: string }).__PES_WS_URL) ||
-    'ws://127.0.0.1:8080/ws';
+    defaultWebSocketUrl();
 
   const [roomId] = useState<string>(
     () => options?.roomId || `room-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`

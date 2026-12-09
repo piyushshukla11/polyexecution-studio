@@ -164,7 +164,7 @@ export const App: React.FC = () => {
 
       {connectionError && (
         <div className="alert-banner alert-warning" data-testid="connection-error-banner">
-          Gateway connection issue: {connectionError}. Ensure Java gateway is running on 127.0.0.1:8080.
+          Gateway connection issue: {connectionError}. Ensure the Java gateway is running (proxied at /ws).
         </div>
       )}
 

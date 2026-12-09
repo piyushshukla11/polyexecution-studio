@@ -84,7 +84,7 @@ test.describe('PolyExecution Studio E2E Browser Suite', () => {
     await expect(page.getByTestId('metric-exit-code')).not.toContainText('0');
   });
 
-  test('executes Python code asserting Submitting -> Accepted -> Running -> Completed without Compiling', async ({
+  test('executes Python code asserting Submitting -> Accepted -> Compiling (syntax check) -> Running -> Completed', async ({
     page
   }) => {
     // Switch language to Python
@@ -100,13 +100,12 @@ test.describe('PolyExecution Studio E2E Browser Suite', () => {
     const runBtn = page.getByTestId('run-button');
     await runBtn.click();
 
-    // Python pipeline has no compilation stage: Submitting -> Accepted -> Running -> Completed
+    // Python is syntax-checked (py_compile) inside the sandbox under STAGE_COMPILING before it runs
     const timeline = page.getByTestId('status-timeline');
     await expect(timeline).toHaveText(
-      'SUBMITTING -> ACCEPTED -> RUNNING -> COMPLETED',
+      'SUBMITTING -> ACCEPTED -> COMPILING -> RUNNING -> COMPLETED',
       { timeout: 15000 }
     );
-    await expect(timeline).not.toContainText('COMPILING');
 
     await expect(page.getByTestId('status-badge')).toContainText('Completed');
 
@@ -115,7 +114,7 @@ test.describe('PolyExecution Studio E2E Browser Suite', () => {
     await expect(page.getByTestId('metric-worker-status')).toContainText('OK');
   });
 
-  test('handles execution timeout and renders Submitting -> Accepted -> Running -> Timed Out', async ({
+  test('handles execution timeout and renders Submitting -> Accepted -> Compiling -> Running -> Timed Out', async ({
     page
   }) => {
     const langSelect = page.getByTestId('language-select');
@@ -130,7 +129,7 @@ test.describe('PolyExecution Studio E2E Browser Suite', () => {
     // Default wall limit is 2000 ms, timeout milestone reaches TIMED_OUT
     const timeline = page.getByTestId('status-timeline');
     await expect(timeline).toHaveText(
-      'SUBMITTING -> ACCEPTED -> RUNNING -> TIMED_OUT',
+      'SUBMITTING -> ACCEPTED -> COMPILING -> RUNNING -> TIMED_OUT',
       { timeout: 15000 }
     );
 
