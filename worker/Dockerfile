@@ -23,14 +23,16 @@ COPY worker /workspace/worker
 WORKDIR /workspace/worker
 RUN gradle installDist --no-daemon
 
-# Stage 3: Runtime image
+# Stage 3: Node.js 20 LTS runtime (Ubuntu 22.04's apt nodejs is 12.x)
+FROM node:20-bookworm-slim AS node-runtime
+
+# Stage 4: Runtime image
 FROM eclipse-temurin:21-jdk-jammy
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
     libc6-dev \
     python3 \
-    nodejs \
     libseccomp2 \
     uidmap \
     procps \
@@ -51,6 +53,10 @@ RUN curl -sSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_V
     ln -s /opt/kotlinc/bin/kotlinc /usr/bin/kotlinc && \
     ln -s /opt/java/openjdk/bin/java /usr/bin/java && \
     ln -s /opt/java/openjdk/bin/javac /usr/bin/javac
+
+# Official Node 20 binary (glibc >= 2.28; jammy ships 2.35). The sandbox binds /usr read-only.
+COPY --from=node-runtime /usr/local/bin/node /usr/bin/node
+RUN node --version
 
 WORKDIR /app
 

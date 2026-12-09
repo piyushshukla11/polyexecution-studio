@@ -35,9 +35,10 @@ services:
       - seccomp:./worker/seccomp-profile.json
     volumes:
       - "${PES_DELEGATED_CGROUP:?Run scripts/verify_docker_compose.sh}:${PES_DELEGATED_CGROUP:?Run scripts/verify_docker_compose.sh}:rw"
-    ports:
-      # Strictly bind to loopback
-      - "127.0.0.1:50051:50051"
+    # No host port: the worker's gRPC API is unauthenticated plaintext, so only the gateway
+    # reaches it over pes-net. For debugging, temporarily add "127.0.0.1:50051:50051".
+    expose:
+      - "50051"
     networks:
       - pes-net
     restart: unless-stopped
