@@ -9,6 +9,10 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import pes.gateway.config.GatewayProperties;
 import pes.gateway.protocol.AssignedUserDto;
+import pes.gateway.protocol.CollabCompactEvent;
+import pes.gateway.protocol.CollabSyncEvent;
+import pes.gateway.protocol.CollabUnlockedEvent;
+import pes.gateway.protocol.CollabUpdateEvent;
 import pes.gateway.protocol.ServerEvent;
 
 import java.io.IOException;
@@ -37,7 +41,7 @@ public class RoomManager {
     };
 
     private AssignedUserDto createAssignedUser(String sessionId) {
-        int colorIdx = Math.abs(sessionId.hashCode()) % PALETTE.length;
+        int colorIdx = Math.floorMod(sessionId.hashCode(), PALETTE.length);
         String shortId = sessionId.length() > 6 ? sessionId.substring(0, 6) : sessionId;
         String roomId = sessionToRoom.get(sessionId);
         Integer clientId = null;
@@ -59,7 +63,7 @@ public class RoomManager {
         WebSocketSession safeSession = new ConcurrentWebSocketSessionDecorator(
             session,
             5000,
-            properties.getMaxMessageBytes()
+            Math.max(properties.getSessionSendBufferBytes(), properties.getMaxMessageBytes())
         );
         activeSessions.put(session.getId(), safeSession);
     }
@@ -261,6 +265,78 @@ public class RoomManager {
             return false;
         }
         return room.addCollabUpdate(updateBase64, properties.getMaxRoomCollabHistory(), properties.getMaxRoomCollabHistoryBytes());
+    }
+
+    public enum CollabRelayResult { RELAYED, HISTORY_FULL, NOT_IN_ROOM }
+
+    /**
+     * Stores an update and relays it to the other members under the room's lock, so every member
+     * receives stored updates in sequence order. Asks the sender for a snapshot once the history
+     * passes the compaction threshold.
+     */
+    public CollabRelayResult relayCollabUpdate(String roomId, String senderSessionId, String updateBase64) {
+        Room room = rooms.get(roomId);
+        if (room == null || !room.hasSession(senderSessionId)) {
+            return CollabRelayResult.NOT_IN_ROOM;
+        }
+        CollabRelayResult result;
+        long deliveredUpTo;
+        synchronized (room) {
+            long seq = room.appendCollabUpdate(updateBase64, properties.getMaxRoomCollabHistory(), properties.getMaxRoomCollabHistoryBytes());
+            if (seq < 0) {
+                result = CollabRelayResult.HISTORY_FULL;
+            } else {
+                broadcastToRoomExcept(roomId, senderSessionId, new CollabUpdateEvent(roomId, updateBase64, seq));
+                result = CollabRelayResult.RELAYED;
+            }
+            // All entries below this were relayed to the sender (queued in order) or sent by it.
+            deliveredUpTo = room.getCollabSeq();
+        }
+        // Also on HISTORY_FULL: the rejected sender's snapshot carries its edit and unlocks the room.
+        if (room.shouldRequestCompaction(properties.getCollabCompactThreshold(), properties.getCollabCompactThresholdBytes(),
+                System.currentTimeMillis(), properties.getCollabCompactMinIntervalMs())) {
+            sendToSession(senderSessionId, new CollabCompactEvent(roomId, deliveredUpTo));
+        }
+        return result;
+    }
+
+    /** Sends the full history to one session, ordered consistently with relayCollabUpdate. Returns historyFull. */
+    public boolean sendCollabSync(String roomId, String sessionId) {
+        Room room = rooms.get(roomId);
+        if (room == null) {
+            sendToSession(sessionId, new CollabSyncEvent(roomId, Collections.emptyList(), false, 0L));
+            return false;
+        }
+        synchronized (room) {
+            boolean full = room.isCollabHistoryFull();
+            sendToSession(sessionId, new CollabSyncEvent(roomId, room.getCollabUpdates(), full, room.getCollabSeq()));
+            return full;
+        }
+    }
+
+    /** Applies a client snapshot; broadcasts collab.unlocked if it lifted the history-full lock. */
+    public Room.CompactResult compactCollabHistory(String roomId, String sessionId, String snapshotBase64, long baseSeq) {
+        Room room = rooms.get(roomId);
+        if (room == null || !room.hasSession(sessionId)) {
+            return Room.CompactResult.INVALID;
+        }
+        boolean unlocked;
+        Room.CompactResult result;
+        synchronized (room) {
+            boolean wasFull = room.isCollabHistoryFull();
+            result = room.compactCollabHistory(snapshotBase64, baseSeq,
+                properties.getMaxRoomCollabHistory(), properties.getMaxRoomCollabHistoryBytes());
+            unlocked = wasFull && result == Room.CompactResult.COMPACTED && !room.isCollabHistoryFull();
+        }
+        if (unlocked) {
+            broadcastToRoom(roomId, new CollabUnlockedEvent(roomId));
+        }
+        return result;
+    }
+
+    public int getCollabHistorySize(String roomId) {
+        Room room = rooms.get(roomId);
+        return room != null ? room.getCollabHistorySize() : 0;
     }
 
     public boolean isCollabHistoryFull(String roomId) {

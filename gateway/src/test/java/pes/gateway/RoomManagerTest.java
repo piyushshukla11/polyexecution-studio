@@ -9,6 +9,7 @@ import org.springframework.web.socket.WebSocketSession;
 import pes.gateway.config.GatewayProperties;
 import pes.gateway.protocol.ErrorEvent;
 import pes.gateway.service.AcquireRunResult;
+import pes.gateway.service.Room;
 import pes.gateway.service.RoomManager;
 import pes.gateway.websocket.GatewayWebSocketHandler;
 
@@ -205,10 +206,10 @@ class RoomManagerTest {
     }
 
     @Test
-    @DisplayName("Effective per-language peak reservation exhausts aggregate memory budget truthfully")
+    @DisplayName("Effective per-language reservation counts physical memory, not address space")
     void testEffectiveLanguagePeakMemoryAdmission() {
         properties.setMaxGlobalConcurrentRuns(10);
-        properties.setMaxAggregateMemoryMb(8192L);
+        properties.setMaxAggregateMemoryMb(1024L);
 
         roomManager.joinRoom("room-jvm1", "s1");
         roomManager.joinRoom("room-jvm2", "s2");
@@ -219,111 +220,63 @@ class RoomManagerTest {
         long kotlinPeak = GatewayWebSocketHandler.computeEffectiveMemoryMb("kotlin", 64L);
         long nodePeak = GatewayWebSocketHandler.computeEffectiveMemoryMb("node", 64L);
         long pyPeak = GatewayWebSocketHandler.computeEffectiveMemoryMb("python", 64L);
+        long cPeak = GatewayWebSocketHandler.computeEffectiveMemoryMb("c", 64L);
 
-        assertEquals(3072L, javaPeak);
-        assertEquals(3072L, kotlinPeak);
-        assertEquals(5120L, nodePeak);
-        assertEquals(512L, pyPeak);
+        assertEquals(256L, javaPeak);
+        assertEquals(512L, kotlinPeak);
+        assertEquals(128L, nodePeak);
+        assertEquals(128L, pyPeak);
+        assertEquals(256L, cPeak);
+        // A larger request raises the reservation; the run itself is the ceiling.
+        assertEquals(512L, GatewayWebSocketHandler.computeEffectiveMemoryMb("python", 512L));
 
-        // Room 1 acquires Java: 3072 MB reserved
+        // Kotlin 512 + Java 256 = 768 MB reserved
         assertEquals(AcquireRunResult.ACQUIRED,
-            roomManager.tryAcquireRun("room-jvm1", "s1", "req-j1", javaPeak));
-        assertEquals(3072L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(1, roomManager.getGlobalActiveRuns());
-
-        // Room 2 acquires Kotlin: 3072 MB reserved (total 6144 MB)
+            roomManager.tryAcquireRun("room-jvm1", "s1", "req-k1", kotlinPeak));
         assertEquals(AcquireRunResult.ACQUIRED,
-            roomManager.tryAcquireRun("room-jvm2", "s2", "req-k1", kotlinPeak));
-        assertEquals(6144L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(2, roomManager.getGlobalActiveRuns());
+            roomManager.tryAcquireRun("room-jvm2", "s2", "req-j1", javaPeak));
+        assertEquals(768L, roomManager.getGlobalAllocatedMemoryMb());
 
-        // Room 3 tries to acquire Java (needs 3072 MB; 6144 + 3072 = 9216 MB > 8192 MB)
+        // Another Kotlin needs 512: 768 + 512 > 1024
         assertEquals(AcquireRunResult.GLOBAL_MEMORY_LIMIT_REACHED,
-            roomManager.tryAcquireRun("room-jvm3", "s3", "req-j2", javaPeak));
-        assertEquals(6144L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(2, roomManager.getGlobalActiveRuns());
+            roomManager.tryAcquireRun("room-jvm3", "s3", "req-k2", kotlinPeak));
 
-        // Room 3 also tries to acquire Node (needs 5120 MB; 6144 + 5120 = 11264 MB > 8192 MB)
-        assertEquals(AcquireRunResult.GLOBAL_MEMORY_LIMIT_REACHED,
-            roomManager.tryAcquireRun("room-jvm3", "s3", "req-n1", nodePeak));
-
-        // Room 4 acquires Python (needs 512 MB; 6144 + 512 = 6656 MB <= 8192 MB)
+        // Node fits: 768 + 128 = 896
         assertEquals(AcquireRunResult.ACQUIRED,
-            roomManager.tryAcquireRun("room-node", "s4", "req-p1", pyPeak));
-        assertEquals(6656L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(3, roomManager.getGlobalActiveRuns());
+            roomManager.tryAcquireRun("room-node", "s4", "req-n1", nodePeak));
+        assertEquals(896L, roomManager.getGlobalAllocatedMemoryMb());
 
-        // Release Room 1 (Java run completes or times out) -> 3584 MB allocated
-        assertTrue(roomManager.releaseRun("room-jvm1", "req-j1"));
-        assertEquals(3584L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(2, roomManager.getGlobalActiveRuns());
-
-        // Release Room 2 (Kotlin run completes) -> 512 MB allocated
-        assertTrue(roomManager.releaseRun("room-jvm2", "req-k1"));
-        assertEquals(512L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(1, roomManager.getGlobalActiveRuns());
-
-        // Room 3 can now acquire Node (512 + 5120 = 5632 MB <= 8192 MB)
+        // Releasing Kotlin frees room for the second Kotlin job
+        assertTrue(roomManager.releaseRun("room-jvm1", "req-k1"));
         assertEquals(AcquireRunResult.ACQUIRED,
-            roomManager.tryAcquireRun("room-jvm3", "s3", "req-n1", nodePeak));
-        assertEquals(5632L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(2, roomManager.getGlobalActiveRuns());
+            roomManager.tryAcquireRun("room-jvm3", "s3", "req-k2", kotlinPeak));
+        assertEquals(896L, roomManager.getGlobalAllocatedMemoryMb());
 
-        // Clean up remaining runs; budget must be strictly 0
-        assertTrue(roomManager.releaseRun("room-node", "req-p1"));
-        assertTrue(roomManager.releaseRun("room-jvm3", "req-n1"));
+        assertTrue(roomManager.releaseRun("room-jvm2", "req-j1"));
+        assertTrue(roomManager.releaseRun("room-jvm3", "req-k2"));
+        assertTrue(roomManager.releaseRun("room-node", "req-n1"));
         assertEquals(0L, roomManager.getGlobalAllocatedMemoryMb());
         assertEquals(0, roomManager.getGlobalActiveRuns());
     }
 
     @Test
-    @DisplayName("Verify Compose budget (16 GiB) admits three Node jobs and rejects fourth")
-    void testNodeComposeBudgetRejectsFourthJob() {
-        properties.setMaxGlobalConcurrentRuns(10);
+    @DisplayName("Compose budget (16 GiB) admits 64 concurrent Node runs; concurrency cap binds first")
+    void testNodeComposeBudgetIsBoundByConcurrencyNotAddressSpace() {
+        properties.setMaxGlobalConcurrentRuns(64);
         properties.setMaxAggregateMemoryMb(16384L);
-
-        roomManager.joinRoom("node-room-1", "s1");
-        roomManager.joinRoom("node-room-2", "s2");
-        roomManager.joinRoom("node-room-3", "s3");
-        roomManager.joinRoom("node-room-4", "s4");
+        properties.setMaxRooms(200);
 
         long nodePeak = GatewayWebSocketHandler.computeEffectiveMemoryMb("node", 128L);
-        assertEquals(5120L, nodePeak);
-
-        // Job 1: 5120 MiB -> 5120 MiB allocated
-        assertEquals(AcquireRunResult.ACQUIRED, roomManager.tryAcquireRun("node-room-1", "s1", "req-1", nodePeak));
-        assertEquals(5120L, roomManager.getGlobalAllocatedMemoryMb());
-
-        // Job 2: 5120 MiB -> 10240 MiB allocated
-        assertEquals(AcquireRunResult.ACQUIRED, roomManager.tryAcquireRun("node-room-2", "s2", "req-2", nodePeak));
-        assertEquals(10240L, roomManager.getGlobalAllocatedMemoryMb());
-
-        // Job 3: 5120 MiB -> 15360 MiB allocated
-        assertEquals(AcquireRunResult.ACQUIRED, roomManager.tryAcquireRun("node-room-3", "s3", "req-3", nodePeak));
-        assertEquals(15360L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(3, roomManager.getGlobalActiveRuns());
-
-        // Job 4: 15360 + 5120 = 20480 > 16384 -> REJECTED
-        assertEquals(AcquireRunResult.GLOBAL_MEMORY_LIMIT_REACHED,
-            roomManager.tryAcquireRun("node-room-4", "s4", "req-4", nodePeak));
-        assertEquals(15360L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(3, roomManager.getGlobalActiveRuns());
-
-        // Release job 1 -> 10240 MiB allocated
-        assertTrue(roomManager.releaseRun("node-room-1", "req-1"));
-        assertEquals(10240L, roomManager.getGlobalAllocatedMemoryMb());
-
-        // Now Job 4 can acquire -> 15360 MiB allocated
-        assertEquals(AcquireRunResult.ACQUIRED, roomManager.tryAcquireRun("node-room-4", "s4", "req-4", nodePeak));
-        assertEquals(15360L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(3, roomManager.getGlobalActiveRuns());
-
-        // Clean up
-        assertTrue(roomManager.releaseRun("node-room-2", "req-2"));
-        assertTrue(roomManager.releaseRun("node-room-3", "req-3"));
-        assertTrue(roomManager.releaseRun("node-room-4", "req-4"));
-        assertEquals(0L, roomManager.getGlobalAllocatedMemoryMb());
-        assertEquals(0, roomManager.getGlobalActiveRuns());
+        assertEquals(128L, nodePeak);
+        for (int i = 0; i < 64; i++) {
+            roomManager.joinRoom("node-room-" + i, "s" + i);
+            assertEquals(AcquireRunResult.ACQUIRED,
+                roomManager.tryAcquireRun("node-room-" + i, "s" + i, "req-" + i, nodePeak));
+        }
+        assertEquals(64L * 128L, roomManager.getGlobalAllocatedMemoryMb());
+        roomManager.joinRoom("node-room-64", "s64");
+        assertEquals(AcquireRunResult.GLOBAL_CONCURRENCY_LIMIT_REACHED,
+            roomManager.tryAcquireRun("node-room-64", "s64", "req-64", nodePeak));
     }
 
     @Test
@@ -553,5 +506,39 @@ class RoomManagerTest {
         assertNotNull(res1.assignedUser());
         assertTrue(res1.assignedUser().getName().startsWith("User-"));
         assertTrue(res1.assignedUser().getColor().startsWith("#"));
+    }
+
+    @Test
+    @DisplayName("Snapshot compaction replaces covered history, keeps later updates, and unlocks a full room")
+    void testCollabSnapshotCompaction() {
+        properties.setMaxRoomCollabHistory(5);
+        properties.setMaxRoomCollabHistoryBytes(1024 * 1024);
+        roomManager.joinRoom("compact-room", "a");
+        roomManager.joinRoom("compact-room", "b");
+
+        for (int i = 0; i < 5; i++) {
+            assertEquals(RoomManager.CollabRelayResult.RELAYED,
+                roomManager.relayCollabUpdate("compact-room", "a", "u" + i));
+        }
+        assertTrue(roomManager.isCollabHistoryFull("compact-room"));
+        assertEquals(RoomManager.CollabRelayResult.HISTORY_FULL,
+            roomManager.relayCollabUpdate("compact-room", "a", "u5"));
+
+        // Client knows seq 0..3 (baseSeq 4): u0..u3 collapse into the snapshot, u4 is kept.
+        assertEquals(Room.CompactResult.COMPACTED,
+            roomManager.compactCollabHistory("compact-room", "b", "snap", 4L));
+        assertEquals(List.of("snap", "u4"), roomManager.getCollabUpdates("compact-room"));
+        assertFalse(roomManager.isCollabHistoryFull("compact-room"));
+
+        // Editing resumes; a stale snapshot covering nothing new is ignored; invalid ones rejected.
+        assertEquals(RoomManager.CollabRelayResult.RELAYED,
+            roomManager.relayCollabUpdate("compact-room", "a", "u6"));
+        assertEquals(Room.CompactResult.STALE,
+            roomManager.compactCollabHistory("compact-room", "b", "snap2", 4L));
+        assertEquals(Room.CompactResult.INVALID,
+            roomManager.compactCollabHistory("compact-room", "b", "snap3", 999L));
+        assertEquals(Room.CompactResult.INVALID,
+            roomManager.compactCollabHistory("compact-room", "outsider", "snap4", 5L));
+        assertEquals(List.of("snap", "u4", "u6"), roomManager.getCollabUpdates("compact-room"));
     }
 }

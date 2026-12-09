@@ -17,8 +17,15 @@ public class Room {
     private final Set<String> sessionIds = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean runActive = new AtomicBoolean(false);
     private final ConcurrentLinkedQueue<Long> runTimestamps = new ConcurrentLinkedQueue<>();
-    private final List<String> collabUpdates = new CopyOnWriteArrayList<>();
+    /** One stored Yjs update (or a compacted snapshot standing in for all updates up to seq). */
+    private record CollabEntry(long seq, String data) {}
+
+    public enum CompactResult { COMPACTED, STALE, INVALID }
+
+    private final List<CollabEntry> collabUpdates = new CopyOnWriteArrayList<>();
     private final AtomicInteger collabByteCount = new AtomicInteger(0);
+    private long nextCollabSeq = 0L;
+    private long lastCompactRequestMs = 0L;
     private final AtomicBoolean collabHistoryFull = new AtomicBoolean(false);
     private final AtomicInteger nextCollabClientId = new AtomicInteger(1);
     private final Map<String, Integer> sessionCollabClientIds = new ConcurrentHashMap<>();
@@ -130,20 +137,85 @@ public class Room {
     }
 
     public synchronized boolean addCollabUpdate(String updateBase64, int maxHistoryCount, int maxHistoryBytes) {
+        return appendCollabUpdate(updateBase64, maxHistoryCount, maxHistoryBytes) >= 0;
+    }
+
+    /** Stores an update and returns its sequence number, or -1 if the history is full. */
+    public synchronized long appendCollabUpdate(String updateBase64, int maxHistoryCount, int maxHistoryBytes) {
         if (updateBase64 == null || updateBase64.isBlank() || collabHistoryFull.get()) {
-            return false;
+            return -1L;
         }
         int updateLength = updateBase64.length();
         if (collabByteCount.get() + updateLength > maxHistoryBytes) {
             collabHistoryFull.set(true);
-            return false;
+            return -1L;
         }
-        collabUpdates.add(updateBase64);
+        long seq = nextCollabSeq++;
+        collabUpdates.add(new CollabEntry(seq, updateBase64));
         collabByteCount.addAndGet(updateLength);
         if (collabUpdates.size() >= maxHistoryCount || collabByteCount.get() >= maxHistoryBytes) {
             collabHistoryFull.set(true);
         }
+        return seq;
+    }
+
+    /** Sequence number the next stored update will get; every stored entry has a smaller one. */
+    public synchronized long getCollabSeq() {
+        return nextCollabSeq;
+    }
+
+    public synchronized int getCollabHistorySize() {
+        return collabUpdates.size();
+    }
+
+    public synchronized int getCollabByteCount() {
+        return collabByteCount.get();
+    }
+
+    /**
+     * Returns true (and records the request time) if the history has grown past the compaction
+     * threshold and no compaction was requested in the last {@code minIntervalMs}.
+     */
+    public synchronized boolean shouldRequestCompaction(int thresholdCount, int thresholdBytes, long nowMs, long minIntervalMs) {
+        if (collabUpdates.size() < 2) return false;
+        if (collabUpdates.size() < thresholdCount && collabByteCount.get() < thresholdBytes) return false;
+        if (nowMs - lastCompactRequestMs < minIntervalMs) return false;
+        lastCompactRequestMs = nowMs;
         return true;
+    }
+
+    /**
+     * Replaces every stored entry with seq &lt; baseSeq by one snapshot. The client guarantees the
+     * snapshot contains every update it has seen with seq &lt; baseSeq (plus its own); entries at or
+     * after baseSeq are kept, and re-applying an update already in the snapshot is a Yjs no-op.
+     * Clears the history-full lock if the compacted history fits again.
+     */
+    public synchronized CompactResult compactCollabHistory(String snapshotBase64, long baseSeq, int maxHistoryCount, int maxHistoryBytes) {
+        if (snapshotBase64 == null || snapshotBase64.isBlank() || baseSeq <= 0 || baseSeq > nextCollabSeq) {
+            return CompactResult.INVALID;
+        }
+        int replaced = 0;
+        int replacedBytes = 0;
+        for (CollabEntry entry : collabUpdates) {
+            if (entry.seq() >= baseSeq) break;
+            replaced++;
+            replacedBytes += entry.data().length();
+        }
+        if (replaced < 2) {
+            return CompactResult.STALE;
+        }
+        int newBytes = collabByteCount.get() - replacedBytes + snapshotBase64.length();
+        if (newBytes > maxHistoryBytes) {
+            return CompactResult.INVALID;
+        }
+        List<CollabEntry> kept = new ArrayList<>(collabUpdates.subList(replaced, collabUpdates.size()));
+        kept.add(0, new CollabEntry(baseSeq - 1, snapshotBase64));
+        collabUpdates.clear();
+        collabUpdates.addAll(kept);
+        collabByteCount.set(newBytes);
+        collabHistoryFull.set(collabUpdates.size() >= maxHistoryCount || newBytes >= maxHistoryBytes);
+        lastCompactRequestMs = 0L;
+        return CompactResult.COMPACTED;
     }
 
     public boolean isCollabHistoryFull() {
@@ -151,7 +223,11 @@ public class Room {
     }
 
     public List<String> getCollabUpdates() {
-        return new ArrayList<>(collabUpdates);
+        List<String> data = new ArrayList<>(collabUpdates.size());
+        for (CollabEntry entry : collabUpdates) {
+            data.add(entry.data());
+        }
+        return data;
     }
 
     public boolean checkCollabSyncRateLimit(String sessionId, int maxPerMinute, long nowMs) {

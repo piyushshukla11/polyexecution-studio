@@ -31,6 +31,10 @@ public class GatewayProperties {
     private int maxRoomCollabHistoryBytes = 2 * 1024 * 1024; // 2 MiB
     private int collabRateLimitPerSec = 120;      // max 120 collab messages / sec per session
     private int collabSyncRateLimitPerMinute = 10; // max 10 collab sync requests / min per session
+    private int collabCompactThreshold = 200;     // ask a client for a snapshot after this many stored updates
+    private int collabCompactThresholdBytes = 512 * 1024; // ...or this many stored bytes
+    private long collabCompactMinIntervalMs = 2000L;      // at most one snapshot request per room per interval
+    private int sessionSendBufferBytes = 16 * 1024 * 1024; // per-session outbound buffer; covers worst-case run.completed (2 x 1 MiB, JSON-escaped)
 
     public String getWorkerGrpcTarget() {
         return workerGrpcTarget;
@@ -158,5 +162,37 @@ public class GatewayProperties {
 
     public void setCollabSyncRateLimitPerMinute(int collabSyncRateLimitPerMinute) {
         this.collabSyncRateLimitPerMinute = collabSyncRateLimitPerMinute;
+    }
+
+    public int getCollabCompactThreshold() {
+        return collabCompactThreshold;
+    }
+
+    public void setCollabCompactThreshold(int collabCompactThreshold) {
+        this.collabCompactThreshold = collabCompactThreshold;
+    }
+
+    public int getCollabCompactThresholdBytes() {
+        return collabCompactThresholdBytes;
+    }
+
+    public void setCollabCompactThresholdBytes(int collabCompactThresholdBytes) {
+        this.collabCompactThresholdBytes = collabCompactThresholdBytes;
+    }
+
+    public long getCollabCompactMinIntervalMs() {
+        return collabCompactMinIntervalMs;
+    }
+
+    public void setCollabCompactMinIntervalMs(long collabCompactMinIntervalMs) {
+        this.collabCompactMinIntervalMs = collabCompactMinIntervalMs;
+    }
+
+    public int getSessionSendBufferBytes() {
+        return sessionSendBufferBytes;
+    }
+
+    public void setSessionSendBufferBytes(int sessionSendBufferBytes) {
+        this.sessionSendBufferBytes = sessionSendBufferBytes;
     }
 }

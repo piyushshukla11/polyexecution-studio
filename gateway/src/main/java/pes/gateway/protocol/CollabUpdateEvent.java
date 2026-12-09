@@ -6,6 +6,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 public class CollabUpdateEvent extends ServerEvent {
     private String roomId;
     private String update;
+    private Long seq;
 
     public CollabUpdateEvent() {
         super("collab.update");
@@ -15,6 +16,20 @@ public class CollabUpdateEvent extends ServerEvent {
         super("collab.update");
         this.roomId = roomId;
         this.update = update;
+    }
+
+    public CollabUpdateEvent(String roomId, String update, long seq) {
+        this(roomId, update);
+        this.seq = seq;
+    }
+
+    /** History sequence number of this update; clients echo the highest seen as baseSeq when compacting. */
+    public Long getSeq() {
+        return seq;
+    }
+
+    public void setSeq(Long seq) {
+        this.seq = seq;
     }
 
     public String getRoomId() {

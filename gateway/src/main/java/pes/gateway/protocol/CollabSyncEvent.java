@@ -9,6 +9,7 @@ public class CollabSyncEvent extends ServerEvent {
     private String roomId;
     private List<String> updates;
     private boolean historyFull;
+    private Long seq;
 
     public CollabSyncEvent() {
         super("collab.sync");
@@ -40,6 +41,20 @@ public class CollabSyncEvent extends ServerEvent {
 
     public void setUpdates(List<String> updates) {
         this.updates = updates;
+    }
+
+    public CollabSyncEvent(String roomId, List<String> updates, boolean historyFull, long seq) {
+        this(roomId, updates, historyFull);
+        this.seq = seq;
+    }
+
+    /** Sequence number after the last update included in this sync. */
+    public Long getSeq() {
+        return seq;
+    }
+
+    public void setSeq(Long seq) {
+        this.seq = seq;
     }
 
     public boolean isHistoryFull() {

@@ -28,7 +28,7 @@ public class RequestValidator {
 
     private static final long DEFAULT_MAX_OUTPUT_KB = 1024L;
     private static final long MIN_MAX_OUTPUT_KB = 16L;
-    private static final long MAX_MAX_OUTPUT_KB = 8192L;
+    private static final long MAX_MAX_OUTPUT_KB = 1024L; // worker cap (ExecutionPipeline.MAX_OUTPUT_KB)
 
     private final GatewayProperties properties;
 

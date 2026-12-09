@@ -43,7 +43,7 @@ class RequestValidatorTest {
     @Test
     @DisplayName("Valid Python run request passes validation with custom limits")
     void testValidPythonRunRequest() {
-        ResourceLimitsDto limits = new ResourceLimitsDto(1500L, 4000L, 128L, 2048L);
+        ResourceLimitsDto limits = new ResourceLimitsDto(1500L, 4000L, 128L, 512L);
         RunMessage run = new RunMessage("room_abc", "req_xyz", "python", "print('hello')", "sample input", limits);
         ValidationResult result = validator.validateRunRequest(run);
 
@@ -53,7 +53,7 @@ class RequestValidatorTest {
         assertEquals(1500L, result.protoLimits().getCpuMs());
         assertEquals(4000L, result.protoLimits().getWallMs());
         assertEquals(128L, result.protoLimits().getMemoryMb());
-        assertEquals(2048L, result.protoLimits().getMaxOutputKb());
+        assertEquals(512L, result.protoLimits().getMaxOutputKb());
     }
 
     @Test
@@ -155,5 +155,15 @@ class RequestValidatorTest {
         ValidationResult jsRes = validator.validateRunRequest(jsRun);
         assertTrue(jsRes.valid());
         assertEquals(Language.LANGUAGE_NODE, jsRes.protoLanguage());
+    }
+
+    @Test
+    @DisplayName("Output limit above the worker cap (1024 KiB) is rejected instead of silently clamped")
+    void testOutputLimitAboveWorkerCapRejected() {
+        ResourceLimitsDto limits = new ResourceLimitsDto(1500L, 4000L, 128L, 2048L);
+        RunMessage run = new RunMessage("room-1", "req-1", "c", "int main() { return 0; }", "", limits);
+        ValidationResult result = validator.validateRunRequest(run);
+        assertFalse(result.valid());
+        assertEquals("INVALID_LIMITS", result.reason());
     }
 }
