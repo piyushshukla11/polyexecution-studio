@@ -54,7 +54,7 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
     @Override
     protected void handleTextMessage(WebSocketSession session, TextMessage message) {
         String payload = message.getPayload();
-        if (payload.length() > properties.getMaxMessageBytes()) {
+        if (message.getPayloadLength() > properties.getMaxMessageBytes()) {
             roomManager.sendToSession(session.getId(),
                 new ErrorEvent("MESSAGE_TOO_LARGE", "Message payload exceeds allowed limit"));
             return;
@@ -65,7 +65,7 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
             root = objectMapper.readTree(payload);
         } catch (Exception e) {
             roomManager.sendToSession(session.getId(),
-                new ErrorEvent("MALFORMED_JSON", "Invalid JSON format: " + e.getMessage()));
+                new ErrorEvent("MALFORMED_JSON", "Message is not valid JSON"));
             return;
         }
 
@@ -83,6 +83,7 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
             case "run" -> handleRun(session, root);
             case "collab.sync" -> handleCollabSync(session);
             case "collab.update" -> handleCollabUpdate(session, root);
+            case "collab.snapshot" -> handleCollabSnapshot(session, root);
             case "collab.awareness" -> handleCollabAwareness(session, root);
             default -> roomManager.sendToSession(session.getId(),
                 new ErrorEvent("UNKNOWN_MESSAGE_TYPE", "Unknown message type: " + type));
@@ -159,9 +160,7 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        List<String> updates = roomManager.getCollabUpdates(roomId);
-        boolean isFull = roomManager.isCollabHistoryFull(roomId);
-        roomManager.sendToSession(session.getId(), new CollabSyncEvent(roomId, updates, isFull));
+        boolean isFull = roomManager.sendCollabSync(roomId, session.getId());
         if (isFull) {
             roomManager.sendToSession(session.getId(),
                 new ErrorEvent("COLLAB_HISTORY_FULL", "Room collaboration history limit reached. Editing has been locked."));
@@ -197,21 +196,54 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        boolean saved = roomManager.addCollabUpdate(roomId, update);
-        if (!saved) {
+        // Store and relay to all other members in the room (strictly excluding sender), in sequence order
+        RoomManager.CollabRelayResult relayed = roomManager.relayCollabUpdate(roomId, session.getId(), update);
+        if (relayed == RoomManager.CollabRelayResult.NOT_IN_ROOM) {
+            roomManager.sendToSession(session.getId(),
+                new ErrorEvent("NOT_IN_ROOM", "Session is not a member of any room"));
+            return;
+        }
+        if (relayed == RoomManager.CollabRelayResult.HISTORY_FULL) {
             roomManager.sendToSession(session.getId(),
                 new ErrorEvent("COLLAB_HISTORY_FULL", "Room collaboration history limit reached. Editing has been locked."));
             return;
         }
 
-        // Relay to all other members in the room (strictly excluding sender)
-        CollabUpdateEvent event = new CollabUpdateEvent(roomId, update);
-        roomManager.broadcastToRoomExcept(roomId, session.getId(), event);
-
         // If this update was the one that filled the history cap, notify entire room to lock editing
         if (roomManager.isCollabHistoryFull(roomId)) {
             roomManager.broadcastToRoom(roomId,
                 new ErrorEvent("COLLAB_HISTORY_FULL", "Room collaboration history limit reached. Editing has been locked."));
+        }
+    }
+
+    private void handleCollabSnapshot(WebSocketSession session, JsonNode root) {
+        String roomId = roomManager.getRoomForSession(session.getId());
+        if (roomId == null) {
+            roomManager.sendToSession(session.getId(),
+                new ErrorEvent("NOT_IN_ROOM", "Session is not a member of any room"));
+            return;
+        }
+
+        JsonNode snapshotNode = root.get("snapshot");
+        JsonNode baseSeqNode = root.get("baseSeq");
+        if (snapshotNode == null || !snapshotNode.isTextual() || snapshotNode.asText().isBlank()
+            || baseSeqNode == null || !baseSeqNode.canConvertToLong()) {
+            roomManager.sendToSession(session.getId(),
+                new ErrorEvent("BAD_REQUEST", "Fields 'snapshot' (base64 string) and 'baseSeq' (integer) are required"));
+            return;
+        }
+
+        if (!roomManager.checkCollabUpdateRateLimit(roomId, session.getId(), System.currentTimeMillis())) {
+            roomManager.sendToSession(session.getId(),
+                new ErrorEvent("RATE_LIMITED", "Collaboration message rate limit exceeded"));
+            return;
+        }
+
+        Room.CompactResult result = roomManager.compactCollabHistory(
+            roomId, session.getId(), snapshotNode.asText(), baseSeqNode.asLong());
+        if (result == Room.CompactResult.INVALID) {
+            roomManager.sendToSession(session.getId(),
+                new ErrorEvent("BAD_REQUEST", "Collaboration snapshot rejected"));
         }
     }
 
@@ -335,6 +367,12 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
             });
     }
 
+    /**
+     * Peak physical memory (cgroup memory.max) a run can use across its compile and run steps.
+     * Mirrors the worker's memory policy (ExecutionPipeline companion constants): compile steps
+     * have fixed ceilings and managed runtimes run with at least 128 MiB. Address-space limits
+     * (RLIMIT_AS) are deliberately not counted: they are virtual reservations, not real memory.
+     */
     public static long computeEffectiveMemoryMb(String language, long requestedMemoryMb) {
         long base = requestedMemoryMb > 0 ? requestedMemoryMb : 64L;
         if (language == null) {
@@ -342,9 +380,11 @@ public class GatewayWebSocketHandler extends TextWebSocketHandler {
         }
         String lang = language.trim().toLowerCase();
         return switch (lang) {
-            case "java", "kotlin" -> Math.max(3072L, base);
-            case "node", "nodejs", "javascript" -> Math.max(5120L, base);
-            case "c", "python" -> Math.max(512L, base);
+            case "c" -> Math.max(256L, base);
+            case "python" -> Math.max(128L, base);
+            case "java" -> Math.max(256L, Math.max(128L, base));
+            case "kotlin" -> Math.max(512L, Math.max(128L, base));
+            case "node", "nodejs", "javascript" -> Math.max(128L, base);
             default -> Math.max(512L, base);
         };
     }

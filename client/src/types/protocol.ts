@@ -47,13 +47,21 @@ export interface CollabAwarenessMessage {
   awareness: string; // base64
 }
 
+/** Full document state replacing every stored update with seq < baseSeq (history compaction). */
+export interface CollabSnapshotMessage {
+  type: 'collab.snapshot';
+  snapshot: string; // base64 Y.encodeStateAsUpdate
+  baseSeq: number;
+}
+
 export type OutgoingMessage =
   | ClientRunMessage
   | RoomJoinMessage
   | RoomLeaveMessage
   | CollabSyncMessage
   | CollabUpdateMessage
-  | CollabAwarenessMessage;
+  | CollabAwarenessMessage
+  | CollabSnapshotMessage;
 
 export interface RoomJoinedEvent {
   type: 'room.joined';
@@ -127,12 +135,29 @@ export interface CollabSyncEvent {
   roomId: string;
   updates: string[];
   historyFull?: boolean;
+  /** Sequence number following the last update in `updates`. */
+  seq?: number;
 }
 
 export interface CollabUpdateEvent {
   type: 'collab.update';
   roomId: string;
   update: string;
+  seq?: number;
+}
+
+/** Server asks this client for a snapshot so it can compact the room history. */
+export interface CollabCompactEvent {
+  type: 'collab.compact';
+  roomId: string;
+  /** Every stored update below this seq has already been delivered to (or sent by) this client. */
+  seq?: number;
+}
+
+/** Compaction freed history space; editing may resume. */
+export interface CollabUnlockedEvent {
+  type: 'collab.unlocked';
+  roomId: string;
 }
 
 export interface CollabAwarenessEvent {
@@ -160,6 +185,8 @@ export type IncomingServerEvent =
   | CollabSyncEvent
   | CollabUpdateEvent
   | CollabAwarenessEvent
+  | CollabCompactEvent
+  | CollabUnlockedEvent
   | GenericErrorEvent;
 
 export type ExecutionUiStatus =

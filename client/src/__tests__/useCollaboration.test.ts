@@ -400,4 +400,77 @@ describe('useCollaboration hook', () => {
       })
     );
   });
+
+  it('answers collab.compact with a full-state snapshot at the highest known seq', () => {
+    const { result } = renderHook(() =>
+      useCollaboration({
+        roomId: 'room-compact',
+        joined: true,
+        sessionId: 'sess-1',
+        assignedUser: { name: 'User-alpha', color: '#30bced' },
+        sendMessage: sendMessageMock
+      })
+    );
+
+    // Before the history has been applied, a compaction request is ignored.
+    act(() => {
+      result.current.processServerMessage({ type: 'collab.compact', roomId: 'room-compact' });
+    });
+    expect(sentMessages.some((m) => m.type === 'collab.snapshot')).toBe(false);
+
+    const remoteDoc = new Y.Doc();
+    remoteDoc.getText('monaco').insert(0, 'hello');
+    const first = uint8ArrayToBase64(Y.encodeStateAsUpdate(remoteDoc));
+    act(() => {
+      result.current.processServerMessage({ type: 'collab.sync', roomId: 'room-compact', updates: [first], seq: 1 });
+    });
+    const sv = Y.encodeStateVector(remoteDoc);
+    remoteDoc.getText('monaco').insert(5, ' world');
+    const second = uint8ArrayToBase64(Y.encodeStateAsUpdate(remoteDoc, sv));
+    act(() => {
+      result.current.processServerMessage({ type: 'collab.update', roomId: 'room-compact', update: second, seq: 6 });
+      result.current.processServerMessage({ type: 'collab.compact', roomId: 'room-compact' });
+    });
+
+    const snapshot = sentMessages.find((m) => m.type === 'collab.snapshot');
+    expect(snapshot).toBeDefined();
+    if (snapshot?.type !== 'collab.snapshot') throw new Error('unreachable');
+    expect(snapshot.baseSeq).toBe(7);
+
+    // A solo editor learns its own updates' seq from the request itself.
+    sentMessages.length = 0;
+    act(() => {
+      result.current.processServerMessage({ type: 'collab.compact', roomId: 'room-compact', seq: 42 });
+    });
+    const solo = sentMessages.find((m) => m.type === 'collab.snapshot');
+    expect(solo?.type === 'collab.snapshot' && solo.baseSeq).toBe(42);
+
+    // The snapshot alone rebuilds the document.
+    const rebuilt = new Y.Doc();
+    Y.applyUpdate(rebuilt, Uint8Array.from(atob(snapshot.snapshot), (c) => c.charCodeAt(0)));
+    expect(rebuilt.getText('monaco').toString()).toBe('hello world');
+  });
+
+  it('unlocks and re-syncs on collab.unlocked', () => {
+    const { result } = renderHook(() =>
+      useCollaboration({
+        roomId: 'room-unlock',
+        joined: true,
+        sessionId: 'sess-1',
+        assignedUser: { name: 'User-alpha', color: '#30bced' },
+        sendMessage: sendMessageMock
+      })
+    );
+    act(() => {
+      result.current.processServerMessage({ type: 'error', code: 'COLLAB_HISTORY_FULL', message: 'full' });
+    });
+    expect(result.current.isLocked).toBe(true);
+
+    sentMessages.length = 0;
+    act(() => {
+      result.current.processServerMessage({ type: 'collab.unlocked', roomId: 'room-unlock' });
+    });
+    expect(result.current.isLocked).toBe(false);
+    expect(sentMessages.some((m) => m.type === 'collab.sync')).toBe(true);
+  });
 });

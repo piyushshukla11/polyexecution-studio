@@ -98,6 +98,7 @@ typedef struct {
     uint32_t rlimit_cpu_soft;  /* e.g. 1 s */
     uint32_t rlimit_cpu_hard;  /* e.g. 2 s */
     uint64_t rlimit_as_bytes;  /* e.g. 128 MiB = 128 * 1024 * 1024 */
+    uint64_t memory_max_bytes; /* cgroup v2 memory.max (physical memory ceiling), e.g. 128 MiB */
     uint64_t rlimit_fsize;     /* e.g. 1 MiB = 1024 * 1024 */
     uint32_t rlimit_nofile;    /* e.g. 64 */
     size_t   max_output_bytes; /* e.g. 64 KiB = 64 * 1024 */

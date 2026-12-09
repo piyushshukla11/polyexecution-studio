@@ -102,7 +102,7 @@ echo "Gateway is ready on 127.0.0.1:$GATEWAY_PORT."
 
 # 3. Start Frontend Client (Vite Preview)
 echo "Starting Vite preview on 127.0.0.1:$CLIENT_PORT..."
-(cd "${REPO_ROOT}/client" && npx vite preview --host 127.0.0.1 --port "$CLIENT_PORT" --strictPort) >"$CLIENT_LOG" 2>&1 &
+(cd "${REPO_ROOT}/client" && PES_GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT}" npx vite preview --host 127.0.0.1 --port "$CLIENT_PORT" --strictPort) >"$CLIENT_LOG" 2>&1 &
 CLIENT_PID=$!
 
 for _ in {1..30}; do
@@ -121,6 +121,6 @@ echo "Frontend preview is ready on 127.0.0.1:$CLIENT_PORT."
 
 # 4. Run Playwright E2E Browser Suite
 echo "Running Playwright browser test suite..."
-(cd "${REPO_ROOT}/client" && npx playwright test)
+(cd "${REPO_ROOT}/client" && PES_CLIENT_URL="http://127.0.0.1:${CLIENT_PORT}" npx playwright test)
 
 echo "=== All Phase 5 Browser E2E verification checks completed successfully ==="

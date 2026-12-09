@@ -166,6 +166,9 @@ export function useCollaboration(options: UseCollaborationOptions) {
   const [synced, setSynced] = useState<boolean>(false);
   const [isLocked, setIsLocked] = useState<boolean>(false);
   const isLockedRef = useRef<boolean>(false);
+  // Every stored room update with seq < knownSeqRef has been applied locally (or originated here).
+  const knownSeqRef = useRef<number>(0);
+  const historyAppliedRef = useRef<boolean>(false);
   const clientIdToSessionRef = useRef<Map<number, string>>(new Map());
   const sessionToClientIdsRef = useRef<Map<string, Set<number>>>(new Map());
   const [collaborators, setCollaborators] = useState<CollaboratorInfo[]>([]);
@@ -304,6 +307,8 @@ export function useCollaboration(options: UseCollaborationOptions) {
   useEffect(() => {
     if (!joined) {
       syncedRoomRef.current = null;
+      knownSeqRef.current = 0;
+      historyAppliedRef.current = false;
       setSynced(false);
       // Retain isLockedRef and isLocked across disconnect to prevent offline divergence
       clientIdToSessionRef.current.clear();
@@ -313,6 +318,8 @@ export function useCollaboration(options: UseCollaborationOptions) {
 
     if (syncedRoomRef.current !== roomId) {
       syncedRoomRef.current = roomId;
+      knownSeqRef.current = 0;
+      historyAppliedRef.current = false;
       sendMessage({ type: 'collab.sync' });
     }
   }, [joined, roomId, sendMessage]);
@@ -326,6 +333,7 @@ export function useCollaboration(options: UseCollaborationOptions) {
             const isFull = !!event.historyFull;
             isLockedRef.current = isFull;
             setIsLocked(isFull);
+            knownSeqRef.current = Math.max(knownSeqRef.current, event.seq ?? 0);
 
             ydoc.transact(() => {
               for (const updateBase64 of event.updates) {
@@ -348,6 +356,7 @@ export function useCollaboration(options: UseCollaborationOptions) {
             }
 
             setEditorText(ytext.toString() || defaultStarter);
+            historyAppliedRef.current = true;
             setSynced(true);
           }
           break;
@@ -358,6 +367,9 @@ export function useCollaboration(options: UseCollaborationOptions) {
               const bytes = base64ToUint8Array(event.update);
               Y.applyUpdate(ydoc, bytes, 'remote');
               setEditorText(ytext.toString());
+              if (typeof event.seq === 'number') {
+                knownSeqRef.current = Math.max(knownSeqRef.current, event.seq + 1);
+              }
             } catch (e) {
               console.error('Failed to apply remote collab update', e);
             }
@@ -471,6 +483,30 @@ export function useCollaboration(options: UseCollaborationOptions) {
             // New participant joined; broadcast our awareness immediately so they see our cursor
             const update = encodeAwarenessUpdate(awareness, [awareness.clientID]);
             sendMessage({ type: 'collab.awareness', awareness: uint8ArrayToBase64(update) });
+          }
+          break;
+
+        case 'collab.compact':
+          // Only a client that has applied the room history can stand in for it.
+          if (event.roomId === roomId && historyAppliedRef.current) {
+            const baseSeq = Math.max(knownSeqRef.current, event.seq ?? 0);
+            if (baseSeq > 0) {
+              const snapshot = Y.encodeStateAsUpdate(ydoc);
+              sendMessage({
+                type: 'collab.snapshot',
+                snapshot: uint8ArrayToBase64(snapshot),
+                baseSeq
+              });
+            }
+          }
+          break;
+
+        case 'collab.unlocked':
+          if (event.roomId === roomId) {
+            isLockedRef.current = false;
+            setIsLocked(false);
+            // Re-sync to pick up any edit that was carried into history by the compacting snapshot.
+            sendMessage({ type: 'collab.sync' });
           }
           break;
 

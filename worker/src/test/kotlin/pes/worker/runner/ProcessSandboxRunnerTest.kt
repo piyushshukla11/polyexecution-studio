@@ -34,6 +34,19 @@ class ProcessSandboxRunnerTest {
     }
 
     @Test
+    fun memoryLimitDrivesCgroupWhileAddressSpaceCanBeRaised() {
+        val runner = ProcessSandboxRunner(Path.of("/bin/true"))
+        val limits = ResourceLimits.newBuilder().setMemoryMb(200).build()
+        val plain = runner.buildCommand("job-2", "/usr/bin/python3", emptyList(), limits, null)
+        assertEquals("200", plain[plain.indexOf("--as-mb") + 1])
+        assertEquals("200", plain[plain.indexOf("--memory-mb") + 1])
+
+        val jvm = runner.buildCommand("job-3", "/usr/bin/java", emptyList(), limits, null, addressSpaceMb = 3072)
+        assertEquals("3072", jvm[jvm.indexOf("--as-mb") + 1])
+        assertEquals("200", jvm[jvm.indexOf("--memory-mb") + 1])
+    }
+
+    @Test
     fun missingProductionRunnerFailsClosedWithoutFallback() = runBlocking {
         val missing = Path.of("/tmp/pes-missing-runner-${System.nanoTime()}")
         val result = ProcessSandboxRunner(missing).run(

@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 
-/* AGENT-WROTE-TIER-A: workspace handoff changes are owner-authorized. */
 
 #include "phase2_rootfs.h"
 
@@ -10,6 +9,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -605,6 +605,52 @@ static int bind_readonly_directory(const char *root, const char *source, const c
     return 0;
 }
 
+/* Like bind_readonly_directory, but a missing source is an error (explicit configuration). */
+static int bind_required_directory(const char *root, const char *source, const char *leaf) {
+    struct stat metadata;
+    if (stat(source, &metadata) < 0) return -1;
+    return bind_readonly_directory(root, source, leaf);
+}
+
+/* Bind each directory entry of the host /opt into <root>/opt, skipping up to two overridden names. */
+static int bind_opt_entries_except(const char *root, const char *skip_a, const char *skip_b) {
+    DIR *dir = opendir("/opt");
+    if (!dir) return errno == ENOENT ? 0 : -1;
+    int result = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if ((skip_a && strcmp(name, skip_a) == 0) || (skip_b && strcmp(name, skip_b) == 0)) continue;
+        char source[PATH_MAX];
+        char leaf[PATH_MAX];
+        if (snprintf(source, sizeof(source), "/opt/%s", name) >= (int)sizeof(source) ||
+            snprintf(leaf, sizeof(leaf), "opt/%s", name) >= (int)sizeof(leaf)) {
+            errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
+        struct stat metadata;
+        if (stat(source, &metadata) < 0) {
+            if (errno == ENOENT) { errno = 0; continue; } /* dangling symlink */
+            result = -1;
+            break;
+        }
+        if (!S_ISDIR(metadata.st_mode)) { errno = 0; continue; }
+        if (bind_readonly_directory(root, source, leaf) < 0) {
+            result = -1;
+            break;
+        }
+        errno = 0;
+    }
+    if (result == 0 && errno != 0) result = -1;
+    int saved_errno = errno;
+    if (closedir(dir) < 0 && result == 0) return -1;
+    errno = saved_errno;
+    return result;
+}
+
 int phase2_rootfs_create_mountpoint(char *path, size_t path_size) {
     if (!path || path_size < sizeof("/tmp/pes-root-XXXXXX")) {
         errno = EINVAL;
@@ -649,36 +695,28 @@ int phase2_rootfs_prepare(const char *host_binary, const char *root, char *targe
         bind_readonly_directory(root, "/bin", "bin") < 0 ||
         bind_readonly_directory(root, "/sbin", "sbin") < 0) return -1;
 
+    /*
+     * Runtime toolchains under /opt. By default the host /opt is bound read-only as-is
+     * (the Docker image installs Kotlin at /opt/kotlinc and Java at /opt/java).
+     * PES_KOTLIN_HOME / PES_NODE_HOME override /opt/kotlinc and /opt/node with an
+     * absolute host directory; the remaining host /opt entries are still bound.
+     * Every mount here is fail-closed: an error aborts sandbox setup.
+     */
     const char *kotlin_home = getenv("PES_KOTLIN_HOME");
-    if (!kotlin_home) {
-        struct stat kh_st;
-        if (stat("/home/zogratis/.local/share/mise/installs/kotlin/2.4.21/kotlinc", &kh_st) == 0 && S_ISDIR(kh_st.st_mode)) {
-            kotlin_home = "/home/zogratis/.local/share/mise/installs/kotlin/2.4.21/kotlinc";
-        }
-    }
-    if (kotlin_home && kotlin_home[0] == '/') {
-        char opt_path[PATH_MAX];
-        if (snprintf(opt_path, sizeof(opt_path), "%s/opt", root) < (int)sizeof(opt_path)) {
-            make_directory(opt_path);
-            bind_readonly_directory(root, kotlin_home, "opt/kotlinc");
-        }
-    } else {
-        bind_readonly_directory(root, "/opt", "opt");
-    }
-
     const char *node_home = getenv("PES_NODE_HOME");
-    if (!node_home) {
-        struct stat nh_st;
-        if (stat("/home/zogratis/.local/share/mise/installs/node/26.8.2", &nh_st) == 0 && S_ISDIR(nh_st.st_mode)) {
-            node_home = "/home/zogratis/.local/share/mise/installs/node/26.8.2";
-        }
+    bool has_kotlin_home = kotlin_home && kotlin_home[0] != '\0';
+    bool has_node_home = node_home && node_home[0] != '\0';
+    if ((has_kotlin_home && kotlin_home[0] != '/') || (has_node_home && node_home[0] != '/')) {
+        errno = EINVAL;
+        return -1;
     }
-    if (node_home && node_home[0] == '/') {
-        char opt_path[PATH_MAX];
-        if (snprintf(opt_path, sizeof(opt_path), "%s/opt", root) < (int)sizeof(opt_path)) {
-            make_directory(opt_path);
-            bind_readonly_directory(root, node_home, "opt/node");
-        }
+    if (!has_kotlin_home && !has_node_home) {
+        if (bind_readonly_directory(root, "/opt", "opt") < 0) return -1;
+    } else {
+        if (bind_opt_entries_except(root, has_kotlin_home ? "kotlinc" : NULL,
+                                    has_node_home ? "node" : NULL) < 0) return -1;
+        if (has_kotlin_home && bind_required_directory(root, kotlin_home, "opt/kotlinc") < 0) return -1;
+        if (has_node_home && bind_required_directory(root, node_home, "opt/node") < 0) return -1;
     }
 
     int is_system_binary = (strncmp(host_binary, "/usr/", 5) == 0 ||

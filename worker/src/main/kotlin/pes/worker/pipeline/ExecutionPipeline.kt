@@ -29,6 +29,9 @@ sealed class ValidationResult {
     data class Invalid(val reason: String) : ValidationResult()
 }
 
+/** File leaf name and launch class for a Java source. */
+data class JavaEntryPoint(val fileClassName: String, val mainClassName: String)
+
 class ExecutionPipeline(val runnerClient: RunnerClient) {
     companion object {
         private val JOB_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
@@ -49,6 +52,63 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
         const val MAX_MEMORY_MB = 512L
         const val DEFAULT_MAX_OUTPUT_KB = 64L
         const val MAX_OUTPUT_KB = 1024L
+
+        /*
+         * Memory policy. ResourceLimits.memoryMb is the cgroup memory.max (physical ceiling);
+         * the separate address-space limit (RLIMIT_AS) is raised for runtimes that reserve large
+         * virtual ranges up front (JVM, V8) but stay small in resident memory.
+         * Keep in sync with GatewayWebSocketHandler.computeEffectiveMemoryMb.
+         */
+        const val C_COMPILE_MEMORY_MB = 256L
+        const val PYTHON_CHECK_MEMORY_MB = 128L
+        const val JAVA_COMPILE_MEMORY_MB = 256L
+        const val KOTLIN_COMPILE_MEMORY_MB = 512L
+        const val NODE_CHECK_MEMORY_MB = 128L
+        const val MANAGED_RUNTIME_MIN_MEMORY_MB = 128L
+        const val COMPILER_ADDRESS_SPACE_MB = 512L
+        const val JVM_ADDRESS_SPACE_MB = 3072L
+        const val NODE_ADDRESS_SPACE_MB = 5120L
+
+        private val JAVA_COMMENT_OR_LITERAL = Regex(
+            "//[^\\n]*|/\\*[\\s\\S]*?\\*/|\"\"\"[\\s\\S]*?\"\"\"|\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*'"
+        )
+        private val JAVA_TYPE_DECL = Regex(
+            "\\b((?:(?:public|protected|private|abstract|final|static|strictfp|sealed|non-sealed)\\s+)*)(class|interface|enum|record)\\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+        )
+        private val JAVA_MAIN_METHOD = Regex("\\bstatic\\s+(?:final\\s+)?void\\s+main\\s*\\(")
+
+        /**
+         * Finds the public top-level type (which fixes the file name) and the type that declares
+         * `static void main`, ignoring comments and string literals.
+         */
+        fun resolveJavaEntryPoint(source: String): JavaEntryPoint {
+            val code = JAVA_COMMENT_OR_LITERAL.replace(source) { match ->
+                // Keep offsets stable; blank out the content.
+                " ".repeat(match.value.length)
+            }
+            data class TypeBody(val name: String, val modifiers: String, val open: Int, val close: Int)
+            val bodies = JAVA_TYPE_DECL.findAll(code).mapNotNull { decl ->
+                val open = code.indexOf('{', decl.range.last + 1)
+                if (open < 0) return@mapNotNull null
+                var depth = 0
+                var close = code.length
+                for (i in open until code.length) {
+                    if (code[i] == '{') depth++
+                    else if (code[i] == '}' && --depth == 0) { close = i; break }
+                }
+                TypeBody(decl.groupValues[3], decl.groupValues[1], open, close)
+            }.toList()
+            fun enclosing(offset: Int) = bodies.filter { it.open < offset && offset < it.close }.sortedBy { it.open }
+            val publicType = bodies.firstOrNull {
+                Regex("\\bpublic\\b").containsMatchIn(it.modifiers) && enclosing(it.open).isEmpty()
+            }?.name
+            val mainOffset = JAVA_MAIN_METHOD.find(code)?.range?.first
+            val mainType = mainOffset?.let { offset ->
+                enclosing(offset).takeIf { it.isNotEmpty() }?.joinToString("$") { it.name }
+            }
+            val fileClass = publicType ?: "Main"
+            return JavaEntryPoint(fileClass, mainType ?: fileClass)
+        }
     }
 
     fun validateRequest(request: ExecuteRequest): ValidationResult {
@@ -128,7 +188,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
         val compileLimits = ResourceLimits.newBuilder()
             .setCpuMs(5000L)
             .setWallMs(8000L)
-            .setMemoryMb(512L)
+            .setMemoryMb(C_COMPILE_MEMORY_MB)
             .setMaxOutputKb(64L)
             .build()
         onProgress?.invoke(ExecutionStage.STAGE_COMPILING)
@@ -137,7 +197,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             binaryPath = "/usr/bin/gcc",
             args = listOf("-O2", "-o", "/workspace/target", "/workspace/source.c"),
             limits = compileLimits,
-            workspace = WorkspaceHandoff(workspace, "source.c", "target")
+            workspace = WorkspaceHandoff(workspace, "source.c", "target"),
+            addressSpaceMb = COMPILER_ADDRESS_SPACE_MB
         )
 
         if (compileResult.status == ExecutionStatus.SANDBOX_ERROR) return buildResponse(request.jobId, compileResult)
@@ -205,7 +266,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
         val compileLimits = ResourceLimits.newBuilder()
             .setCpuMs(3000L)
             .setWallMs(5000L)
-            .setMemoryMb(512L)
+            .setMemoryMb(PYTHON_CHECK_MEMORY_MB)
             .setMaxOutputKb(64L)
             .build()
         onProgress?.invoke(ExecutionStage.STAGE_COMPILING)
@@ -214,7 +275,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             binaryPath = pythonBin,
             args = listOf("-m", "py_compile", "/workspace/source.py"),
             limits = compileLimits,
-            workspace = WorkspaceHandoff(workspace, "source.py")
+            workspace = WorkspaceHandoff(workspace, "source.py"),
+            addressSpaceMb = COMPILER_ADDRESS_SPACE_MB
         )
 
         if (compileResult.status == ExecutionStatus.SANDBOX_ERROR) return buildResponse(request.jobId, compileResult)
@@ -246,9 +308,9 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
     ): ExecuteResponse {
         val javacBin = System.getenv("PES_JAVAC_BIN") ?: "/usr/bin/javac"
         val javaBin = System.getenv("PES_JAVA_BIN") ?: "/usr/bin/java"
-        val publicClassMatch = Regex("public\\s+class\\s+([A-Za-z0-9_]+)").find(request.sourceCode)
-        val className = publicClassMatch?.let { it.groupValues[1] } ?: "Main"
-        val sourceLeaf = "$className.java"
+        val entryPoint = resolveJavaEntryPoint(request.sourceCode)
+        val className = entryPoint.mainClassName
+        val sourceLeaf = "${entryPoint.fileClassName}.java"
         val classArtifactName = "target.jar"
         val sourceFile = workspace.resolve(sourceLeaf)
         writePrivateSource(sourceFile, request.sourceCode)
@@ -256,7 +318,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
         val compileLimits = ResourceLimits.newBuilder()
             .setCpuMs(5000L)
             .setWallMs(8000L)
-            .setMemoryMb(3072L)
+            .setMemoryMb(JAVA_COMPILE_MEMORY_MB)
             .setMaxOutputKb(64L)
             .build()
         onProgress?.invoke(ExecutionStage.STAGE_COMPILING)
@@ -265,7 +327,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             binaryPath = javacBin,
             args = listOf("-J-XX:CompressedClassSpaceSize=64m", "-J-XX:MaxMetaspaceSize=64m", "-d", "/workspace", "/workspace/$sourceLeaf"),
             limits = compileLimits,
-            workspace = WorkspaceHandoff(workspace, sourceLeaf, classArtifactName)
+            workspace = WorkspaceHandoff(workspace, sourceLeaf, classArtifactName),
+            addressSpaceMb = JVM_ADDRESS_SPACE_MB
         )
 
         if (compileResult.status == ExecutionStatus.SANDBOX_ERROR) return buildResponse(request.jobId, compileResult)
@@ -285,7 +348,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
 
         onProgress?.invoke(ExecutionStage.STAGE_RUNNING)
         val javaLimits = ResourceLimits.newBuilder(limits)
-            .setMemoryMb(limits.memoryMb.coerceAtLeast(3072L))
+            .setMemoryMb(limits.memoryMb.coerceAtLeast(MANAGED_RUNTIME_MIN_MEMORY_MB))
             .build()
         val runResult = runnerClient.run(
             jobId = request.jobId,
@@ -293,20 +356,18 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             args = listOf("-Xmx64m", "-Xms16m", "-XX:CompressedClassSpaceSize=64m", "-XX:MaxMetaspaceSize=64m", "-cp", "/workspace/$classArtifactName", className),
             limits = javaLimits,
             stdin = request.stdin,
-            workspace = WorkspaceHandoff(workspace, classArtifactName)
+            workspace = WorkspaceHandoff(workspace, classArtifactName),
+            addressSpaceMb = JVM_ADDRESS_SPACE_MB
         )
         return buildResponse(request.jobId, runResult)
     }
 
-    private fun resolveNodeBinary(): String {
-        val env = System.getenv("PES_NODE_BIN")
-        if (env != null) return env
-        if (Files.isExecutable(Path.of("/usr/bin/node"))) return "/usr/bin/node"
-        if (Files.isExecutable(Path.of("/home/zogratis/.local/share/mise/installs/node/26.8.2/bin/node"))) {
-            return "/opt/node/bin/node"
-        }
-        return "/usr/bin/node"
-    }
+    /**
+     * Node binary as seen from inside the sandbox. Set PES_NODE_BIN to override; when the
+     * runner bind-mounts PES_NODE_HOME at /opt/node, use PES_NODE_BIN=/opt/node/bin/node.
+     */
+    private fun resolveNodeBinary(): String =
+        System.getenv("PES_NODE_BIN")?.takeIf { it.isNotBlank() } ?: "/usr/bin/node"
 
     private suspend fun executeNode(
         request: ExecuteRequest,
@@ -321,7 +382,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
         val compileLimits = ResourceLimits.newBuilder()
             .setCpuMs(3000L)
             .setWallMs(5000L)
-            .setMemoryMb(5120L)
+            .setMemoryMb(NODE_CHECK_MEMORY_MB)
             .setMaxOutputKb(64L)
             .build()
         onProgress?.invoke(ExecutionStage.STAGE_COMPILING)
@@ -330,7 +391,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             binaryPath = nodeBin,
             args = listOf("--check", "/workspace/source.js"),
             limits = compileLimits,
-            workspace = WorkspaceHandoff(workspace, "source.js")
+            workspace = WorkspaceHandoff(workspace, "source.js"),
+            addressSpaceMb = NODE_ADDRESS_SPACE_MB
         )
 
         if (compileResult.status == ExecutionStatus.SANDBOX_ERROR) return buildResponse(request.jobId, compileResult)
@@ -344,7 +406,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
 
         onProgress?.invoke(ExecutionStage.STAGE_RUNNING)
         val nodeLimits = ResourceLimits.newBuilder(limits)
-            .setMemoryMb(limits.memoryMb.coerceAtLeast(5120L))
+            .setMemoryMb(limits.memoryMb.coerceAtLeast(MANAGED_RUNTIME_MIN_MEMORY_MB))
             .build()
         val runResult = runnerClient.run(
             jobId = request.jobId,
@@ -352,7 +414,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             args = listOf("/workspace/source.js"),
             limits = nodeLimits,
             stdin = request.stdin,
-            workspace = WorkspaceHandoff(workspace, "source.js")
+            workspace = WorkspaceHandoff(workspace, "source.js"),
+            addressSpaceMb = NODE_ADDRESS_SPACE_MB
         )
         return buildResponse(request.jobId, runResult)
     }
@@ -370,7 +433,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
         val compileLimits = ResourceLimits.newBuilder()
             .setCpuMs(35000L)
             .setWallMs(45000L)
-            .setMemoryMb(3072L)
+            .setMemoryMb(KOTLIN_COMPILE_MEMORY_MB)
             .setMaxOutputKb(64L)
             .build()
         onProgress?.invoke(ExecutionStage.STAGE_COMPILING)
@@ -390,7 +453,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
                 "/workspace/target.jar"
             ),
             limits = compileLimits,
-            workspace = WorkspaceHandoff(workspace, "source.kt", "target.jar")
+            workspace = WorkspaceHandoff(workspace, "source.kt", "target.jar"),
+            addressSpaceMb = JVM_ADDRESS_SPACE_MB
         )
 
         if (compileResult.status == ExecutionStatus.SANDBOX_ERROR) return buildResponse(request.jobId, compileResult)
@@ -410,7 +474,7 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
 
         onProgress?.invoke(ExecutionStage.STAGE_RUNNING)
         val kotlinLimits = ResourceLimits.newBuilder(limits)
-            .setMemoryMb(limits.memoryMb.coerceAtLeast(3072L))
+            .setMemoryMb(limits.memoryMb.coerceAtLeast(MANAGED_RUNTIME_MIN_MEMORY_MB))
             .build()
         val runResult = runnerClient.run(
             jobId = request.jobId,
@@ -418,7 +482,8 @@ class ExecutionPipeline(val runnerClient: RunnerClient) {
             args = listOf("-Xmx64m", "-Xms16m", "-XX:CompressedClassSpaceSize=64m", "-XX:MaxMetaspaceSize=64m", "-jar", "/workspace/target.jar"),
             limits = kotlinLimits,
             stdin = request.stdin,
-            workspace = WorkspaceHandoff(workspace, "target.jar")
+            workspace = WorkspaceHandoff(workspace, "target.jar"),
+            addressSpaceMb = JVM_ADDRESS_SPACE_MB
         )
         return buildResponse(request.jobId, runResult)
     }

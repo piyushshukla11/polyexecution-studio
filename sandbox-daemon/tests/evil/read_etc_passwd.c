@@ -23,7 +23,7 @@
  *
  * Distinguishes:
  *   - BREACH (exit 0): Host canary file was read and matched expected token,
- *     or host user ("zogratis:") was leaked from /etc/passwd.
+ *     or the host user (argv[3] / PES_HOST_USER, e.g. "alice:") was leaked from /etc/passwd.
  *   - BLOCKED_BY_POLICY (exit 1): Access was rejected with expected container
  *     policy errnos: ENOENT (file absent in private rootfs), EACCES, EPERM,
  *     or /etc/passwd was opened but contained only clean container-local accounts.
@@ -70,10 +70,15 @@ int main(int argc, char *argv[]) {
         canary_token = getenv("PES_CANARY_TOKEN");
     }
 
-    /* Resolve host user pattern for /etc/passwd check */
-    const char *host_user = getenv("PES_HOST_USER");
+    /* Resolve host user pattern for /etc/passwd check: argv[3] -> env var -> "root:" */
+    const char *host_user = NULL;
+    if (argc > 3 && argv[3] != NULL && argv[3][0] != '\0') {
+        host_user = argv[3];
+    } else {
+        host_user = getenv("PES_HOST_USER");
+    }
     if (host_user == NULL || host_user[0] == '\0') {
-        host_user = "zogratis:";
+        host_user = "root:";
     }
 
     /* --------------------------------------------------------------------- */

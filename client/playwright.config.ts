@@ -8,7 +8,7 @@ export default defineConfig({
     timeout: 10000
   },
   use: {
-    baseURL: 'http://127.0.0.1:5173',
+    baseURL: process.env.PES_CLIENT_URL || 'http://127.0.0.1:5173',
     browserName: 'chromium',
     launchOptions: {
       executablePath: '/usr/bin/chromium',

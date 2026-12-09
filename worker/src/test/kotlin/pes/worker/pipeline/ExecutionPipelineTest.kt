@@ -148,6 +148,51 @@ class ExecutionPipelineTest {
         assertWorkspaceRemoved(fake.calls.first().workspace)
     }
 
+    @Test
+    fun javaEntryPointHandlesModifiersCommentsAndNonPublicMain() {
+        assertEquals(
+            JavaEntryPoint("Solution", "Solution"),
+            ExecutionPipeline.resolveJavaEntryPoint("public final class Solution { public static void main(String[] a) {} }")
+        )
+        assertEquals(
+            JavaEntryPoint("Real", "Real"),
+            ExecutionPipeline.resolveJavaEntryPoint(
+                "// public class Fake {}\n/* public class AlsoFake */\nString s = \"public class InString\";\n" +
+                    "public abstract class Real { public static void main(String[] a) {} }"
+            )
+        )
+        assertEquals(
+            JavaEntryPoint("Main", "Runner"),
+            ExecutionPipeline.resolveJavaEntryPoint(
+                "class Helper { int x; }\nclass Runner { static void main(String[] args) {} }"
+            )
+        )
+        assertEquals(
+            JavaEntryPoint("Main", "Main"),
+            ExecutionPipeline.resolveJavaEntryPoint("int x = 1;")
+        )
+        assertEquals(
+            JavaEntryPoint("Outer", "Outer\$Inner"),
+            ExecutionPipeline.resolveJavaEntryPoint(
+                "public class Outer { static class Inner { public static void main(String[] a) { char c = '}'; } } }"
+            )
+        )
+    }
+
+    @Test
+    fun managedRuntimesSeparatePhysicalMemoryFromAddressSpace() = runBlocking {
+        val fake = FakeRunnerClient()
+        val request = ExecuteRequest.newBuilder().setJobId("mem-node").setLanguage(Language.LANGUAGE_NODE)
+            .setSourceCode("console.log(1)")
+            .setLimits(ResourceLimits.newBuilder().setMemoryMb(64).build()).build()
+        ExecutionPipeline(fake).execute(request)
+
+        val run = fake.calls.last()
+        assertEquals(ExecutionPipeline.MANAGED_RUNTIME_MIN_MEMORY_MB, run.memoryMb)
+        assertEquals(ExecutionPipeline.NODE_ADDRESS_SPACE_MB, run.addressSpaceMb)
+        assertTrue(fake.calls.none { it.memoryMb > ExecutionPipeline.MAX_MEMORY_MB })
+    }
+
     private class InspectingFakeRunner : FakeRunnerClient() {
         var workspaceWasPrivate = false
         var artifactWasPrivate = false
@@ -158,7 +203,8 @@ class ExecutionPipelineTest {
             args: List<String>,
             limits: ResourceLimits,
             stdin: String,
-            workspace: WorkspaceHandoff?
+            workspace: WorkspaceHandoff?,
+            addressSpaceMb: Long
         ): RunnerResult {
             if (workspace != null) {
                 val dirMode = Files.getAttribute(workspace.directory, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Int
@@ -166,7 +212,7 @@ class ExecutionPipelineTest {
                 val sourceMode = Files.getAttribute(source, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Int
                 workspaceWasPrivate = dirMode and 0x3f == 0 && sourceMode and 0x3f == 0
             }
-            val result = super.run(jobId, binaryPath, args, limits, stdin, workspace)
+            val result = super.run(jobId, binaryPath, args, limits, stdin, workspace, addressSpaceMb)
             if (workspace?.artifactName != null) {
                 val artifact = workspace.directory.resolve(workspace.artifactName)
                 val mode = Files.getAttribute(artifact, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Int
