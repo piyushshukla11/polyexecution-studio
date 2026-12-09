@@ -31,7 +31,9 @@ interface RunnerClient {
         args: List<String> = emptyList(),
         limits: ResourceLimits,
         stdin: String = "",
-        workspace: WorkspaceHandoff? = null
+        workspace: WorkspaceHandoff? = null,
+        /** RLIMIT_AS in MiB; 0 means "same as limits.memoryMb". limits.memoryMb is the cgroup memory.max. */
+        addressSpaceMb: Long = 0L
     ): RunnerResult
 }
 
@@ -49,11 +51,13 @@ class ProcessSandboxRunner(
         binaryPath: String,
         args: List<String>,
         limits: ResourceLimits,
-        workspace: WorkspaceHandoff?
+        workspace: WorkspaceHandoff?,
+        addressSpaceMb: Long = 0L
     ): List<String> {
         val wallMs = if (limits.wallMs > 0) limits.wallMs else 2000L
         val cpuMs = if (limits.cpuMs > 0) limits.cpuMs else 1000L
         val memoryMb = if (limits.memoryMb > 0) limits.memoryMb else 128L
+        val asMb = if (addressSpaceMb > 0) addressSpaceMb else memoryMb
         val maxOutputKb = if (limits.maxOutputKb > 0) limits.maxOutputKb else 64L
         val cpuSoftSec = (cpuMs / 1000L).coerceAtLeast(1L)
         val cpuHardSec = (cpuSoftSec + 1L).coerceAtLeast(2L)
@@ -62,7 +66,8 @@ class ProcessSandboxRunner(
             add(runnerBinary.toAbsolutePath().normalize().toString())
             addAll(listOf("--job-id", jobId, "--timeout-ms", wallMs.toString()))
             addAll(listOf("--cpu-soft", cpuSoftSec.toString(), "--cpu-hard", cpuHardSec.toString()))
-            addAll(listOf("--as-mb", memoryMb.toString(), "--fsize-mb", "64", "--max-output-kb", maxOutputKb.toString()))
+            addAll(listOf("--as-mb", asMb.toString(), "--memory-mb", memoryMb.toString()))
+            addAll(listOf("--fsize-mb", "64", "--max-output-kb", maxOutputKb.toString()))
             if (workspace != null) {
                 addAll(listOf("--workspace", workspace.directory.toAbsolutePath().normalize().toString()))
                 addAll(listOf("--source-file", workspace.sourceName))
@@ -80,7 +85,8 @@ class ProcessSandboxRunner(
         args: List<String>,
         limits: ResourceLimits,
         stdin: String,
-        workspace: WorkspaceHandoff?
+        workspace: WorkspaceHandoff?,
+        addressSpaceMb: Long
     ): RunnerResult = withContext(Dispatchers.IO) {
         if (!Files.isExecutable(runnerBinary)) {
             return@withContext RunnerResult.sandboxError(
@@ -93,7 +99,7 @@ class ProcessSandboxRunner(
             return@withContext RunnerResult.sandboxError(jobId, "stdin exceeds maximum of $MAX_STDIN_BYTES bytes")
         }
 
-        val command = buildCommand(jobId, binaryPath, args, limits, workspace)
+        val command = buildCommand(jobId, binaryPath, args, limits, workspace, addressSpaceMb)
         val process = try {
             processStarter(command)
         } catch (e: Exception) {
@@ -219,7 +225,9 @@ open class FakeRunnerClient(
         val binaryPath: String,
         val args: List<String>,
         val stdin: String,
-        val workspace: WorkspaceHandoff?
+        val workspace: WorkspaceHandoff?,
+        val memoryMb: Long = 0L,
+        val addressSpaceMb: Long = 0L
     )
 
     val calls = mutableListOf<Call>()
@@ -231,9 +239,10 @@ open class FakeRunnerClient(
         args: List<String>,
         limits: ResourceLimits,
         stdin: String,
-        workspace: WorkspaceHandoff?
+        workspace: WorkspaceHandoff?,
+        addressSpaceMb: Long
     ): RunnerResult {
-        calls.add(Call(jobId, binaryPath, args.toList(), stdin, workspace))
+        calls.add(Call(jobId, binaryPath, args.toList(), stdin, workspace, limits.memoryMb, addressSpaceMb))
         val result = cannedResults.getOrNull(nextResult++) ?: if (binaryPath == "/usr/bin/gcc") {
             RunnerResult(
                 jobId = jobId,
